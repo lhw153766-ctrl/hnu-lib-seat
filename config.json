@@ -1,0 +1,15 @@
+{
+  "_说明": "本次实验：只抢赫曦研修空间 75 号；start/end=0 表示用房间开放时段(06:30-22:30)",
+  "targets": [
+    {"addr": "hnu_lib1_3F2", "start": 0, "end": 0, "seats": ["075"]}
+  ],
+  "date": "tomorrow",
+  "fire_at": "22:00:00",
+  "preheat_seconds": 5,
+  "concurrency": 1,
+  "gap": 0.10,
+  "per_target_rounds": 200,
+  "max_rounds": 40,
+  "retry_seconds": 150,
+  "late_tolerance": 90
+}

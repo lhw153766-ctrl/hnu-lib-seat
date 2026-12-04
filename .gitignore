@@ -1,0 +1,29 @@
+# 会话与应用密钥（切勿提交）
+session.json
+session-backup-*.json
+
+# 运行产物
+logs/
+.tmp-cookies/
+.tmp-cookies-e2e/
+.tmp-live.db
+.tmp-p.db
+.tmp-x.db
+.tmp-t.db
+.tmp-try.db
+.tmp-scan.db
+.tmp-*.db
+.tmp-*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log

@@ -1,0 +1,215 @@
+# HNU-Seat · 湖南大学图书馆自动抢座
+
+> 目标系统：`chaxin.hnu.edu.cn`（超星移动端 H5 座位预约，即微信小程序里那套）
+> 平台：Windows 10 / 11 + Python 3.9+
+> 效果：每天 21:59 自动就位，22:00:00 整点并发提交预约请求，抢次日座位
+
+---
+
+## 它能做什么
+
+```
+每天 22:00 整，图书馆放出「次日」座位（预约窗口 22:00–23:45）
+        ↓
+本工具 21:59 预热（拉座位列表 / 时段刻度），22:00:00.000 开始密集提交
+        ↓
+抢到后图书馆系统里出现一条预约记录
+        ↓
+⚠️ 必须在签到窗口内到馆扫码签到，否则记违约
+```
+
+不破解密码：会话来自**你自己电脑上微信小程序的登录态**（等于你本人在操作）。
+
+---
+
+## 快速开始
+
+```powershell
+# 1. 依赖（只装 requests；cryptography 可选）
+python -m pip install -r requirements.txt
+
+# 2. 抓会话（详见下方「会话」一节）
+python get_session.py
+
+# 3. 自检
+python hnu_seat.py status
+
+# 4. 装每日定时任务（21:59 触发）
+.\安装定时任务.ps1
+```
+
+---
+
+## 会话（唯一需要人工的一步）
+
+`chaxin.hnu.edu.cn` 的登录态只能在微信小程序里建立，本工具从微信内置 Chromium 的
+Cookie 库读出来（Chrome `v10` 格式：DPAPI 主密钥 + AES-256-GCM）。
+
+```powershell
+python get_session.py
+```
+
+它会自动：
+
+1. 定位 `%APPDATA%\Tencent\xwechat\radium\web\Local State`，取 `os_crypt.encrypted_key`
+2. `CryptUnprotectData` 解出 AES-256 主密钥
+3. 解 `Network\Cookies` 里 `chaxin.hnu.edu.cn` 的加密值（去掉 Chrome 130+ 的 32 字节域名哈希前缀）
+4. 打一次 `SeatAreaHandler.ashx` 验证，通过才写 `session.json`
+
+### 关键细节：`ASP.NET_SessionId` 是会话级 Cookie
+
+`has_expires = 0`，**微信一退出就没了**。所以正确顺序是：
+
+```
+微信打开小程序 → 进入「座位预约」页
+        ↓
+彻底退出微信（托盘右键 → 退出微信）
+        ↓
+立刻 python get_session.py     ← 要抢在会话 Cookie 被清理前
+```
+
+如果微信运行中读不到（`Permission denied` / `JET_errFileAccessDenied`，Chromium 独占锁），
+有两个办法：
+
+- **A**：`Stop-Process -Name Weixin -Force` 强杀，1 秒后立刻跑 `get_session.py`
+- **B**：微信退出后再跑，但成功率低（会话 Cookie 可能已被清）
+
+### 会话有效期
+
+**约 60 分钟无请求就失效**。实测：间隔 61 分钟仍可用，85 分钟已失效。
+所以一次抓取大概够一晚，**每天 21:59 前重抓一次最稳**。
+
+---
+
+## 命令
+
+```powershell
+python get_session.py                 # 抓/刷新登录状态
+python hnu_seat.py status             # 会话 + 黑名单 + 我的预约
+python hnu_seat.py seats --addr hnu_lib1_3F2
+python hnu_seat.py book  --addr hnu_lib1_3F1 --date tomorrow --start 480 --end 1350
+python hnu_seat.py book  --addr hnu_lib1_3F2 --seats 075,077,076   # 按优先级指定座位
+python hnu_seat.py now                # 立刻按 config.json 抢
+python hnu_seat.py cancel --id 1234567 --name "1-3F1-119"
+python autopilot.py --preheat-only    # 只预热，验证配置
+python autopilot.py --once            # 等下一个开抢时刻（计划任务调这个）
+python autopilot.py --daily           # 常驻，天天自动
+```
+
+---
+
+## 配置 `config.json`
+
+```json
+{
+  "targets": [
+    {"addr": "hnu_lib1_3F2", "start": 0, "end": 0, "seats": ["075", "077", "076"]},
+    {"addr": "hnu_lib1_3F1", "start": 480, "end": 1350}
+  ],
+  "date": "tomorrow",
+  "fire_at": "22:00:00",
+  "preheat_seconds": 5,
+  "concurrency": 8
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `addr` | 房间代码，见下表 |
+| `start` / `end` | **从 00:00 起的分钟数**：06:30=390，08:00=480，22:30=1350；写 `0` = 用房间开放时段 |
+| `seats` | 只想坐固定座位时填三位座位号；**数组顺序就是优先级**，逐个尝试 |
+| `date` | `today` 或 `tomorrow` |
+| `fire_at` | 开抢时刻，保持 `22:00:00` |
+| `concurrency` | 并发数，建议 ≤ 12 |
+
+### 房间代码
+
+| 代码 | 名称 | 座位数 | 开放时段 |
+|---|---|---|---|
+| `hnu_lib1_3F2` | 赫曦研修空间（3F） | 95 | 06:30–22:30 |
+| `hnu_lib1_3F1` | 三楼中文社科文献借阅室 | 116 | 08:00–22:30 |
+| `hnu_lib1_4F1` | 四楼中文自科（一） | 144 | 08:00–22:30 |
+| `hnu_lib1_5F1` | 五楼中文自科（二） | 428 | 08:00–22:30 |
+| `hnu_lib1_6F1` | 六楼中文自科（三） | 388 | 08:00–22:30 |
+| `hnu_lib1_7F1` | 七楼中文自科（四） | 314 | 08:00–22:30 |
+| `hnu_lib1_8F1` | 八楼自习室 | 352 | 06:30–22:30 |
+
+---
+
+## 业务规则（实测）
+
+| 项 | 值 |
+|---|---|
+| 当日预约窗口 | `00:00 – 21:30` |
+| **次日预约窗口** | **`22:00 – 23:45`** ← 抢座时刻 |
+| 时段刻度 | 06:30=390 … 22:30=1350，步长 `BookTimeScale=120` |
+| 一人一约 | 已有预约再订 → `您已预约该时段` |
+| 签到窗口 | 开始前 15 分钟 ~ 开始后 15 分钟，需到馆扫码 |
+| 违约 | 不去也不取消 → 记违约，累计进黑名单 |
+
+⚠️ **`SeatStatus` 不可信**：`getMapPointInit` 返回的座位状态恒为 `2`（连刚约到手的也显示 2），
+无法用来判断余量。唯一可信信号是**直接提交预约的返回**。
+
+---
+
+## 接口（逆向所得，供参考）
+
+| Handler | data_type | 作用 |
+|---|---|---|
+| `SeatAreaHandler.ashx` | `list` | 分馆 + 预约窗口 |
+| `SeatAddressHandler.ashx` | `show_list` | 区域列表（含 mapId、座位数） |
+| `SeatInfoHandler.ashx` | `getMapPointInit` | 座位点位 |
+| `SeatDateHandler.ashx` | `getSeatInit` | 时段刻度 |
+| `SeatDateHandler.ashx` | `getCode` | 32 位十六进制挑战码 |
+| `SeatDateHandler.ashx` | `seatDate` | **预约主接口** |
+| `SeatDateHandler.ashx` | `cancel_seat_date` | 取消预约 |
+| `SeatRecordHandler.ashx` | `current_seat_date_list` | 我的预约 |
+| `SeatCheckHandler.ashx` | `checkBlackAndStopBook` | 黑名单检查 |
+
+预约主接口参数：
+
+```
+code       = jsencrypt(挑战码)      # DES-ECB(key='TBAIHN58') + 大写Hex
+seatno     = 座位码，如 HNU13F3075
+seatname   = 同上
+seatdate   = "today" | "tomorrow"
+datetime   = "开始分钟,结束分钟"
+```
+
+`jsencrypt` 是站点 `base3jm.js` 里的函数，本项目用 `signer_node.js` 在 Node 里原样加载它
+（无 Node 时降级为明文码，实测服务端接受）。
+
+---
+
+## 实测结论
+
+- 签名、并发、对时、会话全链路可用，已实测成功预约
+- **赫曦研修空间（3F2）竞争极激烈**：实测 22:00 开放后不到 1 秒，整间房 95 个座位全部「已被预约」
+- 3F1 / 5F1 / 8F1 座位多、竞争小，随手就能约到
+- 想稳拿座位，建议配「目标房间 → 兜底房间」两级 targets
+
+---
+
+## 免责与边界
+
+仅供学习 HTTP 接口、加密与自动化；请遵守图书馆预约规则，**不要开大并发**（`concurrency` ≤ 12），
+抢到必须到馆签到，别把账号打进黑名单。因使用产生的违约、封禁等后果由使用者自负。
+
+`lib/base3jm.js` 是站点自己的前端加密库，为让签名与站点一致而保留；它不属于本项目版权。
+
+---
+
+## 文件结构
+
+```
+hnu_seat.py          核心（会话/签名/查询/预约/取消/抢座引擎）
+autopilot.py         定时抢座（计划任务入口，支持 --once / --daily / --preheat-only）
+get_session.py       从微信 Cookie 库提取会话
+aesgcm_pure.py       纯 Python AES-256-GCM（无 cryptography 时自动启用）
+sharedcopy.py        共享读被 Chromium 独占的文件
+signer_node.js       调用站点 jsencrypt 生成签名
+lib/base3jm.js       站点加密库（勿删）
+config.json          目标房间/时段/座位优先级/并发
+安装定时任务.ps1      一键装/卸 Windows 计划任务
+新手教程.md / *.docx  面向新手的图文教程
+```
