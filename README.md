@@ -68,6 +68,11 @@ python get_session.py
 [B] 等文件释放 / 提示你用 Stop-Process 强杀后再跑
 ```
 
+两处硬细节：
+
+- 合并时按「主文件与 `Cookies-wal` 的较新时间」排序，SQLite 开 WAL 后主文件 mtime 可能几天不变
+- 复制会连带 `-wal` / `-journal`，并清理残留的 `-shm`（陈旧 WAL 重放进新库会 malformed）
+
 **最省事的正确姿势（不用退微信）：**
 
 ```
@@ -241,10 +246,26 @@ hnu_seat.py          核心（会话/签名/查询/预约/取消/抢座引擎）
 autopilot.py         定时抢座（计划任务入口，支持 --once / --daily / --preheat-only）
 get_session.py       从微信 Cookie 库提取会话
 aesgcm_pure.py       纯 Python AES-256-GCM（无 cryptography 时自动启用）
-sharedcopy.py        共享读被 Chromium 独占的文件
+sharedcopy.py        共享读被 Chromium 独占的文件（含 -wal/-journal 处理）
 signer_node.js       调用站点 jsencrypt 生成签名
 lib/base3jm.js       站点加密库（勿删）
 config.json          目标房间/时段/座位优先级/并发
 安装定时任务.ps1      一键装/卸 Windows 计划任务
-新手教程.md / *.docx  面向新手的图文教程
+新手教程.md / docs/新手教程.docx
+tests/               自检脚本（python tests/run_all.py）
 ```
+
+---
+
+## 开发者
+
+```powershell
+python tests/run_all.py     # 跑全部自检，任一失败则退出码非 0
+```
+
+| 脚本 | 覆盖 |
+|---|---|
+| `tests/selftest_sharedcopy.py` | 共享读、`ReadFile` 错误必须抛出、`-wal/-journal` 拷贝、`-shm` 清理、空文件视为失败 |
+| `tests/selftest_merge.py` | 跨库优先级、同库 `last_access_utc`、老 schema、A/B 混合顺序、前导点域归并 |
+| `tests/selftest_get_session.py` | `verify()` 八个分支（正常/业务拒绝/空响应/HTML/302/500/网络/缺 requests） |
+| `tests/selftest_main.py` | `main()` 五种结局的返回码与落盘行为（全部用 tempfile，不碰真实 `session.json`） |

@@ -72,7 +72,8 @@ class Session:
         if not os.path.exists(session_file):
             log("找不到会话文件 %s，请先运行：python get_session.py" % session_file)
             raise SystemExit(2)
-        raw = json.load(open(session_file, encoding="utf-8-sig"))
+        with open(session_file, encoding="utf-8-sig") as f:
+            raw = json.load(f)
         cookies = raw.get("chaxin.hnu.edu.cn") or raw
         self.s = requests.Session()
         self.s.trust_env = False
@@ -312,7 +313,8 @@ def build_targets(sess, specs, date):
 
 
 def load_config(path=CONFIG_FILE):
-    return json.load(open(path, encoding="utf-8-sig"))
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
 
 
 # ------------------------------------------------------------------ CLI

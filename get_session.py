@@ -86,7 +86,8 @@ def master_key():
     if not ls:
         sys.exit("找不到微信的 Local State，确认 PC 微信已登录过并打开过小程序")
     try:
-        st = json.load(open(ls, encoding="utf-8-sig"))
+        with open(ls, encoding="utf-8-sig") as f:
+            st = json.load(f)
     except Exception as e:
         sys.exit("读取 Local State 失败：%r" % (e,))
     ek = st.get("os_crypt", {}).get("encrypted_key")
@@ -120,8 +121,23 @@ def decrypt(key, enc, host):
 
 
 # --------------------------------------------------------------- Cookie 库
+SIDECARS = ("-wal", "-journal")
+
+
+def _db_mtime(path):
+    """库的"活跃时间"：取主文件与 -wal 的最大值。
+    SQLite 开 WAL 后新写入落在 Cookies-wal 里，主文件 mtime 可能几天不变。"""
+    best = 0.0
+    for p in [path] + [path + suf for suf in SIDECARS]:
+        try:
+            best = max(best, os.path.getmtime(p))
+        except OSError:
+            continue
+    return best
+
+
 def cookie_dbs():
-    """返回 [(路径, mtime), ...]，**最新库在前**（顺序即优先级）"""
+    """返回 [(路径, 活跃时间), ...]，**最新库在前**（顺序即优先级）"""
     pats = [
         os.path.expandvars(r"%APPDATA%\Tencent\xwechat\radium\web\profiles\*\Network\Cookies"),
         os.path.expandvars(r"%APPDATA%\Tencent\WeChat\*\Network\Cookies"),
@@ -131,22 +147,23 @@ def cookie_dbs():
         out += glob.glob(p)
     uniq = []
     for f in sorted(set(out)):
-        try:
-            uniq.append((f, os.path.getmtime(f)))
-        except OSError:
+        if not os.path.exists(f):
             continue
+        uniq.append((f, _db_mtime(f)))
     return sorted(uniq, key=lambda x: x[1], reverse=True)
 
 
 def _shared_copy(src, dst):
-    """共享读（微信运行中也能读）；不支持/失败时抛异常"""
+    """共享读（微信运行中也能读）；内部会清理旧 dst/-wal/-shm"""
     import sharedcopy
     return sharedcopy.copy_db(src, dst)
 
 
 def copy_live(dbs):
     """
-    方案 A：趁微信运行中共享读。返回 [(dst, mtime)]，失败的不包含在内。
+    方案 A：趁微信运行中共享读。返回 (got, failed)
+    got    = [(dst, 活跃时间)]，只含成功读到的
+    failed = [src]，共享读失败（被锁/出错）的
     """
     os.makedirs(TMP, exist_ok=True)
     got, failed = [], []
@@ -160,10 +177,22 @@ def copy_live(dbs):
     return got, failed
 
 
+def _copy_sidecars(src, dst):
+    """顺带拷 -wal / -journal：强杀微信后最新写入常还留在 WAL 里"""
+    for suf in SIDECARS:
+        p = src + suf
+        if not os.path.exists(p):
+            continue
+        try:
+            shutil.copy2(p, dst + suf)
+        except Exception:
+            pass
+
+
 def copy_with_wait(dbs, wait_sec=900):
-    """方案 B：等微信释放文件（正常复制，成功后不再需要微信占用文件）"""
+    """方案 B：等微信释放文件（正常复制）"""
     os.makedirs(TMP, exist_ok=True)
-    got, pending = [], [(s, m) for s, m in dbs]
+    got, pending = [], list(dbs)
     if not pending:
         return got
     print("  等待微信释放文件（最多 %d 秒）……" % wait_sec)
@@ -174,7 +203,14 @@ def copy_with_wait(dbs, wait_sec=900):
         for src, mt in list(pending):
             dst = os.path.join(TMP, hashlib.md5(src.encode("utf-8")).hexdigest() + ".db")
             try:
+                # 先清理旧文件，避免陈旧的 -wal 被重放进新库
+                for stale in [dst] + [dst + s for s in ("-wal", "-journal", "-shm")]:
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
                 shutil.copy2(src, dst)
+                _copy_sidecars(src, dst)
                 got.append((dst, mt))
                 pending.remove((src, mt))
                 print("  [+] 已复制：%s" % src)
@@ -207,7 +243,10 @@ def merge_jars(dbs, key):
     两层合并规则：
       1) 同一个库内：`last_access_utc` 大的（后访问的）胜出；
       2) 跨库之间：**最新库优先**，旧库不得覆盖新库（原 Bug 修复点）。
-    dbs 必须是 [(路径, mtime), ...] 且已按 mtime 倒序。
+    dbs 必须是 [(路径, 活跃时间), ...] 且已按活跃时间倒序。
+
+    注意：解密时用原始 host（Chrome 130+ 的域名哈希校验依赖它），
+          存桶时去掉前导点，让 `.chaxin.hnu.edu.cn` 与 `chaxin.hnu.edu.cn` 合并。
     """
     jars = {}
     for db, _mt in dbs:                    # 新库在前
@@ -223,7 +262,8 @@ def merge_jars(dbs, key):
                 continue
             if v is None:
                 continue
-            local.setdefault(host, {})[name] = v     # 同库：后面的覆盖前面的
+            bucket = host[1:] if host.startswith(".") else host
+            local.setdefault(bucket, {})[name] = v   # 同库：后面的覆盖前面的
         for host, kv in local.items():
             bucket = jars.setdefault(host, {})
             for name, v in kv.items():
@@ -235,16 +275,21 @@ WAIT_SECONDS = 900
 
 
 def harvest():
-    """返回 (jars, mode, locked, read_ok)
+    """返回 (jars, mode, locked, nread)
     mode: 'live' = 微信运行中共享读成功且拿到会话级 Cookie
           'wait' = 回退到等释放后读取
           'partial' = 只读到部分库（有库仍被锁）
+    nread: 实际成功读取的库数量
     """
     key, ls = master_key()
     print("  主密钥来源：%s" % ls)
     dbs = cookie_dbs()
     if not dbs:
         sys.exit("没找到微信的 Cookie 库，请先在 PC 微信里打开过一次图书馆小程序")
+
+    # 每次开始前清空临时目录，避免上一次残留的 -wal / -shm 污染这次的库
+    if os.path.isdir(TMP):
+        shutil.rmtree(TMP, ignore_errors=True)
 
     # ---- 方案 A：共享读（微信不用退）----
     live, failed = copy_live(dbs)
@@ -259,14 +304,19 @@ def harvest():
     # ---- 方案 B：等释放 ----
     if not failed:
         return jars, "live", [], len(live)
+    if WAIT_SECONDS <= 0:
+        print("  [B] --no-wait：跳过等待，%d 个库读不到" % len(failed))
+        return jars, "partial", failed, len(live)
 
     print("  [B] 有 %d 个库被独占锁定，尝试等它释放" % len(failed))
     more = copy_with_wait([(s, m) for s, m in dbs if s in failed], WAIT_SECONDS)
-    merged = live + more
+    # 关键：必须重新按活跃时间倒序，否则"运行中被锁、释放后读到的新库"
+    # 会被前面 live 里的旧库用 setdefault 挡掉
+    merged = sorted(live + more, key=lambda x: x[1], reverse=True)
     jars = merge_jars(merged, key) if merged else jars
+    got_names = set(os.path.basename(d) for d, _ in more)
     still = [s for s, _ in dbs if s in failed and
-             not any(os.path.basename(d).startswith(hashlib.md5(s.encode("utf-8")).hexdigest())
-                     for d, _ in more)]
+             hashlib.md5(s.encode("utf-8")).hexdigest() + ".db" not in got_names]
     if SESSION_COOKIE in (jars.get(TARGET_HOST) or {}):
         return jars, "wait", still, len(merged)
     return jars, "partial" if still else "wait", still, len(merged)
@@ -392,8 +442,10 @@ def main():
         print("      c. 若仍报被占用，改为强杀后立刻跑：")
         print("         PowerShell:  Stop-Process -Name Weixin,WeChat -Force")
         print("         紧接着:      python get_session.py")
-        json.dump({"chaxin.hnu.edu.cn": target, "saved_at": int(time.time())},
-                  open(OUT_BAD, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        with open(OUT_BAD, "w", encoding="utf-8") as f:
+            json.dump({"chaxin.hnu.edu.cn": target,
+                       "saved_at": int(time.time())},
+                      f, ensure_ascii=False, indent=2)
         print("\n    （已把这批不完整的 Cookie 存到 session.invalid.json 供排查）")
         return 1
 
@@ -402,15 +454,19 @@ def main():
     ok, info = verify(target)
 
     if ok is True:
-        json.dump({"chaxin.hnu.edu.cn": target, "saved_at": int(time.time())},
-                  open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        with open(OUT, "w", encoding="utf-8") as f:
+            json.dump({"chaxin.hnu.edu.cn": target,
+                       "saved_at": int(time.time())},
+                      f, ensure_ascii=False, indent=2)
         print("\n[√] 会话有效！分馆列表已拿到，已写入 %s" % OUT)
         print("    下一步： python hnu_seat.py status")
         return 0
 
     if ok is False:
-        json.dump({"chaxin.hnu.edu.cn": target, "saved_at": int(time.time())},
-                  open(OUT_BAD, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        with open(OUT_BAD, "w", encoding="utf-8") as f:
+            json.dump({"chaxin.hnu.edu.cn": target,
+                       "saved_at": int(time.time())},
+                      f, ensure_ascii=False, indent=2)
         print("\n[×] 会话无效：%s" % info)
         print("    多为小程序页面已过期（约 60 分钟无请求就失效）。")
         print("    请在微信里重新进入一次「座位预约」页，然后重跑本脚本。")
