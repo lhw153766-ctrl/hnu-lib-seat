@@ -54,25 +54,60 @@ python get_session.py
 1. 定位 `%APPDATA%\Tencent\xwechat\radium\web\Local State`，取 `os_crypt.encrypted_key`
 2. `CryptUnprotectData` 解出 AES-256 主密钥
 3. 解 `Network\Cookies` 里 `chaxin.hnu.edu.cn` 的加密值（去掉 Chrome 130+ 的 32 字节域名哈希前缀）
-4. 打一次 `SeatAreaHandler.ashx` 验证，通过才写 `session.json`
+4. 校验是否拿到会话级 Cookie `ASP.NET_SessionId`（缺了会明确提示，不会只丢个 JSON 解析错误）
+5. 打一次 `SeatAreaHandler.ashx` 验证；**只有验证通过才写 `session.json`**
 
-### 关键细节：`ASP.NET_SessionId` 是会话级 Cookie
+### 抓取策略：先共享读，失败才强杀
 
-`has_expires = 0`，**微信一退出就没了**。所以正确顺序是：
+脚本内置两级策略：
 
 ```
-微信打开小程序 → 进入「座位预约」页
-        ↓
-彻底退出微信（托盘右键 → 退出微信）
-        ↓
-立刻 python get_session.py     ← 要抢在会话 Cookie 被清理前
+[A] 共享读（sharedcopy：CreateFileW + FILE_SHARE_READ|WRITE|DELETE）
+      微信开着也能读，会话级 Cookie 还在 → 直接成功
+        ↓ 若目标库被 Chromium 排它锁住
+[B] 等文件释放 / 提示你用 Stop-Process 强杀后再跑
 ```
 
-如果微信运行中读不到（`Permission denied` / `JET_errFileAccessDenied`，Chromium 独占锁），
-有两个办法：
+**最省事的正确姿势（不用退微信）：**
 
-- **A**：`Stop-Process -Name Weixin -Force` 强杀，1 秒后立刻跑 `get_session.py`
-- **B**：微信退出后再跑，但成功率低（会话 Cookie 可能已被清）
+```
+微信打开小程序 → 进入「座位预约」页，停在那
+        ↓
+保持微信开着，直接运行： python get_session.py
+```
+
+如果提示 `有 N 个 Cookie 库被微信独占`，就强杀后立刻跑（1 秒内）：
+
+```powershell
+Stop-Process -Name Weixin,WeChat -Force
+python get_session.py
+```
+
+### ⚠️ 关键细节：`ASP.NET_SessionId` 是会话级 Cookie
+
+`has_expires = 0`，**微信正常退出（托盘右键 → 退出微信）时会被清空**，只剩持久化 Cookie
+（`cookie_come_app` / `cookie_come_sno` / `cookie_unit_name` …）。这时脚本会明确告诉你：
+
+```
+[×] 缺少会话级 Cookie `ASP.NET_SessionId`
+    它没有过期时间（has_expires=0），微信退出时会被清空。
+```
+
+**所以不要用托盘正常退出微信**，要么共享读，要么强杀。
+
+### 抓取失败时的诊断
+
+`verify()` 不再直接 `.json()` 硬转，而是先看 HTTP 层，非 200 / 302 / 非 JSON / 网络异常
+分别给不同提示，并打印状态码、最终 URL、`Location`、`Content-Type` 和响应体前 200 字符：
+
+| 现象 | 脚本提示的方向 |
+|---|---|
+| 302 跳转 | 会话失效被踢，重进「座位预约」页 |
+| 空响应 | VPN/代理拦截或校园网未认证 |
+| 返回 HTML | 被网关登录页拦截，或接口地址变了 |
+| `ConnectionError` | 网络不通，先浏览器试 `chaxin.hnu.edu.cn` |
+
+不完整的 Cookie 会写到 `session.invalid.json`（不进版本库），方便排查，**不会污染 `session.json`**。
 
 ### 会话有效期
 

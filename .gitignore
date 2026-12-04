@@ -1,5 +1,6 @@
 # 会话与应用密钥（切勿提交）
 session.json
+session.invalid.json
 session-backup-*.json
 
 # 运行产物
